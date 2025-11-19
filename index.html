@@ -1,0 +1,1611 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Colors of Delft Virtual Gallery</title>
+  <style>
+    html,body{margin:0;height:100%;overflow:hidden;background:#0d0f13}
+    #ui{position:fixed;top:12px;left:12px;z-index:10;font:12px/1.4 system-ui,Segoe UI,Roboto;color:#eaeaf0}
+    #ui .panel{background:rgba(20,20,24,.85);backdrop-filter:blur(6px);
+      border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:10px 12px;max-width:360px}
+    #ui h1{margin:0 0 6px;font-size:14px}
+    .key{display:inline-block;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);
+      padding:2px 6px;border-radius:6px;margin-right:6px}
+    #mini{border:1px solid rgba(255,255,255,.25);border-radius:8px;background:#000;margin-top:8px}
+    #tooltip{position:fixed;pointer-events:none;background:rgba(0,0,0,.7);color:#fff;padding:6px 8px;
+      border-radius:6px;font:12px/1.3 system-ui,Segoe UI,Roboto;display:none}
+    #modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:20}
+    #modal .card{background:#111827;color:#e5e7eb;border:1px solid rgba(255,255,255,.12);border-radius:14px;max-width:900px;width:92%;box-shadow:0 10px 40px rgba(0,0,0,.45);overflow:hidden}
+    #modal header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.1)}
+    #modal header h2{font:600 14px/1.2 system-ui;margin:0}
+    #modal .body{display:flex;gap:12px;padding:12px;flex-wrap:wrap}
+    #modal img{max-width:540px;max-height:70vh;object-fit:contain;background:#000}
+    #modal .meta{min-width:220px;flex:1}
+    #modal .close{cursor:pointer;padding:6px 10px;border-radius:8px;background:#1f2937;border:1px solid rgba(255,255,255,.12)}
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.min.js"></script>
+</head>
+<body>
+  <div id="ui" class="panel">
+    <h1>Colors of Delft Virtual Gallery</h1>
+    <div>
+      <span class="key">Sleep</span> horizontaal rondkijken ·
+      <span class="key">Scroll</span> vooruit/achteruit · Hoogte 1.60 m
+    </div>
+    <div id="count" style="margin-top:6px;color:#cfd3dc"></div>
+    <canvas id="mini" width="240" height="120"></canvas>
+  </div>
+  <div id="tooltip"></div>
+  <canvas id="c"></canvas>
+  <div id="modal">
+    <div class="card">
+      <header>
+        <h2 id="mtitle">Werk</h2>
+        <button class="close" id="mclose">Sluiten</button>
+      </header>
+      <div class="body">
+        <img id="mimg" alt="werk"/>
+        <div class="meta">
+          <div id="mdesc">Klik op een schilderij om details te zien. Bestandsnaam: <code>schilderijen/&lt;id&gt;.jpg</code></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function(){
+  // ======= PARAMS =======
+  const ROOM   = { L: 25, W: 14, H: 3.6 }; // W was 12
+  const WALL_T = 0.20;
+  const WALL_HANG_OFFSET = 0.12; // extra nudge into room for wall-hung art
+  const H_EYE  = 1.55;
+  const FOV    = 55; //was 75
+  const OPENING = 2.5;
+  const FREEST = { t: 0.25, H: ROOM.H, inset: OPENING };
+
+  // Aantal schilderijen per wandvlak (segment)
+  const ART_PER_SEG = 3;
+
+  // Paneelnummering: 01, 02, 03, ...
+  let panelIndex = 1;
+  function nextPanelId(){
+    return String(panelIndex++).padStart(2,'0');
+  }
+
+  let   xW1 = ROOM.L/3;
+  let   xW2 = 2*ROOM.L/3;
+  const off = 0.9;
+  const SCROLL_STEP = 2.0;
+  const ROOF = { gap: 0.9, over: 0.6 };
+
+  // Verzamel alle schilderij-groups + rail-info voor spots
+  const artworks = [];
+  const rails = [];
+
+  // ======= THREE =======
+  const canvas = document.getElementById('c');
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.20; // iets lichter
+  renderer.physicallyCorrectLights = true;
+  renderer.sortObjects = true;
+
+  const scene = new THREE.Scene();
+  scene.background = makeSkyTexture();
+  const camera = new THREE.PerspectiveCamera(FOV, innerWidth/innerHeight, 0.05, 500);
+  camera.up.set(0,1,0);
+  addEventListener('resize', ()=>{ renderer.setSize(innerWidth, innerHeight); camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); });
+
+  function updateCount(){
+    const el=document.getElementById('count'); if(!el) return;
+    const n = window.__artCount||0;
+    el.textContent = 'Werken geplaatst: '+n+'  ·  Tip: zet beelden in /schilderijen (id.jpg)';
+  }
+
+  // ======= Basislicht =======
+  // Zacht daglicht van boven, neutrale bodem
+  const hemi = new THREE.HemisphereLight(0xf5f7ff, 0xb0b3ba, 0.55);
+  scene.add(hemi);
+
+  // "Skylight" van boven
+  const sun = new THREE.DirectionalLight(0xffffff, 0.85);
+  sun.position.set(ROOM.L/2, ROOM.H * 2.0, ROOM.W * 0.2);
+  sun.castShadow = true;
+  sun.shadow.mapSize.width  = 2048;
+  sun.shadow.mapSize.height = 2048;
+  sun.shadow.radius = 3;
+  sun.shadow.bias   = -0.0005;
+  scene.add(sun);
+
+// Zachte globale opheldering
+scene.add(new THREE.AmbientLight(0xffffff, 0.25));
+
+// ❌ uplight van onder UIT – dat geeft onrealistische schaduwen
+// (dit blok kun je gewoon helemaal verwijderen of uitcommentariëren)
+
+  // ======= Materials =======
+ // ======= Materials =======
+const matWall=new THREE.MeshStandardMaterial({
+  color:0xf7f7f5,
+  roughness:0.88,
+  metalness:0.0
+});
+const matMid=new THREE.MeshStandardMaterial({
+  color:0xf0eee8,
+  roughness:0.9,
+  metalness:0.0
+});
+const matWallDark = new THREE.MeshStandardMaterial({
+  color: 0x707070,
+  roughness: 0.92,
+  metalness: 0.0
+});
+
+// 🔹 FOTO OP ONDERKANT DAK
+const roofTex = new THREE.TextureLoader().load("textures/plafond.jpg");
+roofTex.colorSpace = THREE.SRGBColorSpace;
+roofTex.wrapS = THREE.ClampToEdgeWrapping;
+roofTex.wrapT = THREE.ClampToEdgeWrapping;
+
+const matRoof = new THREE.MeshStandardMaterial({
+  map: roofTex,
+  color: 0xffffff,   // laat de foto zelf de kleur bepalen
+  roughness: 0.4,    // beetje matte projectie
+  metalness: 0.0
+  // side: THREE.FrontSide  // NIET veranderen: front = onderkant door de rotatie
+});
+
+
+  const matGlass=new THREE.MeshPhysicalMaterial({color:0xffffff, metalness:0, roughness:0, transmission:0.95, thickness:0.02, ior:1.5, transparent:true, opacity:0.22});
+  const matPost=new THREE.MeshStandardMaterial({color:0xdadada, roughness:0.4, metalness:0.05});
+    const matCeilBox = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.88,
+    metalness: 0.0
+  });
+
+  // cirkel-patroon voor het verlaagde plafond
+  const ceilPatternTex = makeCeilingPatternTexture();
+/*
+  const matCeilGlow = new THREE.MeshStandardMaterial({
+    color: 0xf7f7f7,
+    roughness: 0.80,
+    metalness: 0.0,
+    emissive: 0xffffff,
+    emissiveIntensity: 0.35, //stond op 5.0 overstraald de cirkels ?
+    map: ceilPatternTex,
+    side: THREE.FrontSide      // front kijkt nu naar beneden → goed
+  });
+*/
+// DEBUG: superzichtbaar plafondpatroon
+const matCeilGlow = new THREE.MeshBasicMaterial({
+  map: ceilPatternTex,
+  color: 0xffffff,        // rood toonfilter over het patroon
+  side: THREE.DoubleSide, // beide kanten zichtbaar
+  transparent: false
+});
+
+  //ART_CONFIG
+  // BETON / LICHT HOUT-ACHTIGE GALERIEVLOER
+  const texLoader = new THREE.TextureLoader();
+  const floorTex  = texLoader.load("textures/beton.jpg"); // of een lichte hout/marmer-texture
+
+  floorTex.colorSpace = THREE.SRGBColorSpace;
+  floorTex.wrapS = THREE.ClampToEdgeWrapping;
+  floorTex.wrapT = THREE.ClampToEdgeWrapping;
+
+  const matFloor = new THREE.MeshPhysicalMaterial({
+  map: floorTex,
+  color: 0xffffff,
+  roughness: 0.12,      // lager = gladdere reflectie
+  metalness: 0.0,
+  clearcoat: 0.9,       // dun glanslaagje
+  clearcoatRoughness: 0.25
+});
+
+  
+  // Rail
+  const matRail = new THREE.MeshStandardMaterial({
+    color: 0xe6e6e6,
+    roughness: 0.25,
+    metalness: 0.15
+  });
+
+  // Spots
+  const matSpotBody = new THREE.MeshStandardMaterial({
+    color: 0xd7d7d7,
+    roughness: 0.45,
+    metalness: 0.2 //was 0.05
+  });
+
+  const matSpotRing = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.3,
+    metalness: 0.05
+  });
+
+  const matSpotMount = new THREE.MeshStandardMaterial({
+    color: 0xf8f8f8,
+    roughness: 0.5,
+    metalness: 0.05
+  });
+
+  const matFrame=new THREE.MeshStandardMaterial({color:0x202225, roughness:0.5, metalness:0.05, emissive:0x111111, emissiveIntensity:0.18});
+  // MAT CANVAS, GEEN EIGEN LICHT
+  const matCanvas = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  side: THREE.FrontSide,   // alleen voorkant; achterkant hoeft niet
+  roughness: 0.9,          // hoog = heel mat
+  metalness: 0.0           // geen metaalglans
+  // geen emissive → doek wordt alleen door spots en omgevingslicht belicht
+});
+
+  const matInfo=new THREE.MeshStandardMaterial({color:0xffffff, roughness:0.95, metalness:0.0, emissive:0xffffff, emissiveIntensity:0.06});
+
+  // ======= Floor & Outer walls =======
+  const floor=new THREE.Mesh(new THREE.PlaneGeometry(ROOM.L,ROOM.W),matFloor);
+  floor.rotation.x=-Math.PI/2; floor.position.set(ROOM.L/2,0,ROOM.W/2); scene.add(floor);
+  function wall(x,y,z,w,h,d,mat){ const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat||matWall); m.position.set(x,y,z); return m; }
+  const wallSouth = wall(ROOM.L/2,ROOM.H/2,0,         ROOM.L,ROOM.H,WALL_T,matWall);
+  const wallNorth = wall(ROOM.L/2,ROOM.H/2,ROOM.W,    ROOM.L,ROOM.H,WALL_T,matWall);
+  const wallWest  = wall(0,         ROOM.H/2,ROOM.W/2,WALL_T,ROOM.H,ROOM.W,matWall);
+  const wallEast  = wall(ROOM.L,    ROOM.H/2,ROOM.W/2,WALL_T,ROOM.H,ROOM.W,matWall);
+  scene.add(wallSouth, wallNorth, wallWest, wallEast);
+
+  
+  // ======= Freestanding walls =======
+  const freeSpan = ROOM.W - FREEST.inset*2;
+  const mid1 = wall(xW1, FREEST.H/2, ROOM.W/2, FREEST.t, FREEST.H, freeSpan, matWallDark);
+  const mid2 = wall(xW2, FREEST.H/2, ROOM.W/2, FREEST.t, FREEST.H, freeSpan, matWallDark);
+  scene.add(mid1, mid2);
+
+  // ======= Roof & Glass with posts =======
+const roofW = ROOM.W + ROOF.over*2,
+      roofL = ROOM.L + ROOF.over*2,
+      roofY = ROOM.H + ROOF.gap;
+
+const roof = new THREE.Mesh(new THREE.PlaneGeometry(roofL, roofW), matRoof);
+roof.rotation.x = Math.PI/2;
+roof.position.set(ROOM.L/2, roofY, ROOM.W/2);
+scene.add(roof);
+
+const glassH = ROOF.gap, yCenterGlass = ROOM.H + glassH/2;
+const postR = 0.04, postH = glassH + 0.06, postNudge = 0.06;
+
+// ====== GLAS IN 6 PANELEN, MET KVOEGEN ======
+// iets donkerder materiaal voor de kitvoeg
+const matJoint = new THREE.MeshStandardMaterial({
+  color: 0x808080, // rood ff0000, // 5b6470,
+  roughness: 0.6,
+  metalness: 0.0
+});
+
+function addGlassStrip(length, x, z, horiz){
+  const panels = 6;
+  const panelW = length / panels;
+  const gap = 0.03;           // “breedte” van de stijl in het vlak
+  const jointDepth = 0.03;    // dikte van de stijl richting zaal
+
+  for (let i = 0; i < panels; i++) {
+    const w = panelW - gap;
+    const offset = -length/2 + (i+0.5)*panelW;
+
+    // ---- GLASPANEEL ----
+    const glass = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, glassH),
+      matGlass
+    );
+
+    if (horiz) {
+      // lange wand: paneel loopt langs X
+      glass.position.set(x + offset, yCenterGlass, z);
+      glass.rotation.y = 0;
+    } else {
+      // korte wand: paneel loopt langs Z
+      glass.position.set(x, yCenterGlass, z + offset);
+      glass.rotation.y = Math.PI/2;
+    }
+    scene.add(glass);
+
+    // ---- STIJL TUSSEN DIT PANEEL EN HET VOLGENDE ----
+    if (i < panels - 1) {
+      let joint;
+
+      if (horiz) {
+        // stijl “staand” in Z-richting
+        joint = new THREE.Mesh(
+          new THREE.BoxGeometry(gap, glassH, jointDepth),
+          matJoint
+        );
+        const jx = x + (-length/2 + (i+1)*panelW);
+        // naar binnen: zuidwand (z < midden) = +, noordwand = -
+        const insideZ = (z < ROOM.W / 2) ? z + jointDepth/2 : z - jointDepth/2;
+        joint.position.set(jx, yCenterGlass, insideZ);
+      } else {
+        // stijl “staand” in X-richting
+        joint = new THREE.Mesh(
+          new THREE.BoxGeometry(jointDepth, glassH, gap),
+          matJoint
+        );
+        const jz = z + (-length/2 + (i+1)*panelW);
+        // naar binnen: westwand (x < midden) = +, oostwand = -
+        const insideX = (x < ROOM.L / 2) ? x + jointDepth/2 : x - jointDepth/2;
+        joint.position.set(insideX, yCenterGlass, jz);
+      }
+
+      scene.add(joint);
+    }
+  }
+}
+
+
+// Glasstroken rond het dak – NU PER WANDVLAK IN 6 PANELEN
+
+// Lange wanden (zuid/noord) hebben 3 wandvlakken → elk vlak krijgt 6 panelen
+(function(){
+  const segments = [
+    { x1: 0,                  x2: xW1 - FREEST.t/2 },
+    { x1: xW1 + FREEST.t/2,   x2: xW2 - FREEST.t/2 },
+    { x1: xW2 + FREEST.t/2,   x2: ROOM.L }
+  ];
+
+  const zSouth = WALL_T/2;
+  const zNorth = ROOM.W - WALL_T/2;
+
+  segments.forEach(seg => {
+    const len = seg.x2 - seg.x1;
+    const mid = (seg.x1 + seg.x2) / 2;
+
+    // Zuid
+    addGlassStrip(len, mid, zSouth, true);
+    // Noord
+    addGlassStrip(len, mid, zNorth, true);
+  });
+})();
+
+// Korte wanden (west/oost) blijven 1 vlak met 6 panelen
+addGlassStrip(ROOM.W, WALL_T/2,          ROOM.W/2,            false);  // west
+addGlassStrip(ROOM.W, ROOM.L - WALL_T/2, ROOM.W/2,            false);  // oost
+
+// 🔹 Acht kolommen: 4 hoeken + 4 bij koppen tussenwanden
+(function addPosts(){
+  const positions = [
+    // 4 hoeken (iets buiten het glas, glas loopt ervoor langs)
+    { x: WALL_T/2,          z: WALL_T/2          },
+    { x: ROOM.L - WALL_T/2, z: WALL_T/2          },
+    { x: WALL_T/2,          z: ROOM.W - WALL_T/2 },
+    { x: ROOM.L - WALL_T/2, z: ROOM.W - WALL_T/2 },
+
+    // 4 bij koppen van de tussenwanden, aan zuid- en noordzijde
+    { x: xW1,               z: WALL_T/2          },
+    { x: xW2,               z: WALL_T/2          },
+    { x: xW1,               z: ROOM.W - WALL_T/2 },
+    { x: xW2,               z: ROOM.W - WALL_T/2 }
+  ];
+
+  positions.forEach(p=>{
+    let px = p.x;
+    let pz = p.z;
+
+    // kleine offset zodat glas "ervoor" loopt
+    if (p.z === WALL_T/2)            pz -= postNudge;                 // zuid
+    else if (p.z === ROOM.W-WALL_T/2) pz += postNudge;                // noord
+    else if (p.x === WALL_T/2)        px -= postNudge;                // west
+    else if (p.x === ROOM.L-WALL_T/2) px += postNudge;                // oost
+
+    const cyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(postR, postR, postH, 20),
+      matPost
+    );
+    cyl.position.set(px, yCenterGlass, pz);
+    scene.add(cyl);
+  });
+})();
+
+
+  
+    // ======= Dropped ceilings with rails & zacht licht =======
+  const ceilThk  = 0.30;
+  const yCeilTop = roofY;
+  const yCeilCtr = yCeilTop - ceilThk/2;
+  const insetShort = OPENING;
+  const insetLong  = 1.50;
+  const railThk    = 0.02;
+
+  // rails hangen 0.15 m onder de onderkant van het verlaagde plafond
+  const RAIL_DROP = 0.15;
+
+    // Helper: afgeronde rechthoek als Shape (in XY-vlak)
+  function makeRoundedRectShape(width, height, radius){
+    const shape = new THREE.Shape();
+
+    const hw = width / 2;
+    const hh = height / 2;
+    const r  = Math.min(radius, hw, hh);
+
+    shape.moveTo(-hw + r, -hh);
+    shape.lineTo(hw - r, -hh);
+    shape.quadraticCurveTo(hw, -hh, hw, -hh + r);
+    shape.lineTo(hw, hh - r);
+    shape.quadraticCurveTo(hw, hh, hw - r, hh);
+    shape.lineTo(-hw + r, hh);
+    shape.quadraticCurveTo(-hw, hh, -hw, hh - r);
+    shape.lineTo(-hw, -hh + r);
+    shape.quadraticCurveTo(-hw, -hh, -hw + r, -hh);
+
+    return shape;
+  }
+
+
+    function addCeilingBoxRailsSpots(xMin, xMax){
+    const w = Math.max(0.2, (xMax - xMin) - insetLong*2);
+    const d = Math.max(0.2, ROOM.W - insetShort*2);
+    const x = xMin + insetLong + w/2;
+    const z = insetShort + d/2;
+
+    // ================== VERLAAGD PLAFOND (AFGEROND) ==================
+    const ceilRadius = 0.80;  // 40 cm straal hoeken
+
+    const ceilShape = makeRoundedRectShape(w, d, ceilRadius);
+    const ceilGeom  = new THREE.ExtrudeGeometry(ceilShape, {
+      depth: ceilThk,
+      bevelEnabled: false
+    });
+
+    // Shape ligt in XY, extrude in +Z → draai naar XZ/Y
+    ceilGeom.rotateX(-Math.PI / 2);
+    // yCeilCtr is het midden van het plafond in hoogte
+    ceilGeom.translate(x, yCeilCtr, z);
+
+    const box = new THREE.Mesh(ceilGeom, matCeilBox);
+    scene.add(box);
+
+    // ================== GLOEIEND VLAK ONDER PLAFOND ==================
+    const yCeilBottom = yCeilCtr - ceilThk/2;
+
+    const glowShape   = makeRoundedRectShape(w, d, ceilRadius);
+    const glowGeom    = new THREE.ShapeGeometry(glowShape);
+    const under       = new THREE.Mesh(glowGeom, matCeilGlow);
+    under.rotation.x  = Math.PI / 2;          // naar XZ-vlak
+    under.position.set(x, yCeilBottom + 0.10, z);
+    scene.add(under);
+
+    // ================== RAILRING MET AFRONDE HOEKEN ==================
+    // rails hangen RAIL_DROP onder de onderkant van het verlaagde plafond
+    const yRailTop    = yCeilBottom - RAIL_DROP;
+    const yRailCenter = yRailTop - railThk/2;
+
+    const railRadius = ceilRadius;   // zelfde afronding als plafond
+    const railWidth  = 0.02;         // ≈ 2 cm railbreedte
+
+    // Buitencontour = rand van plafond
+    const outerShape = makeRoundedRectShape(w, d, railRadius);
+
+    // Binnencontour = iets kleiner → smalle ring
+    const innerW2 = Math.max(w - 2*railWidth, 0.1);
+    const innerD2 = Math.max(d - 2*railWidth, 0.1);
+    const innerRadius = Math.max(0, railRadius - railWidth);
+    const innerShape  = makeRoundedRectShape(innerW2, innerD2, innerRadius);
+    outerShape.holes.push(innerShape);
+
+    const extrudeSettings = {
+      depth: railThk,
+      bevelEnabled: false
+    };
+
+    const railGeom = new THREE.ExtrudeGeometry(outerShape, extrudeSettings);
+    railGeom.rotateX(-Math.PI / 2);
+    // centreer de railring op yRailCenter
+    railGeom.translate(x, yRailCenter, z);
+
+    const railMesh = new THREE.Mesh(railGeom, matRail);
+    scene.add(railMesh);
+
+    // ================== RAIL-METADATA VOOR SPOTS ==================
+    // Spots hangen op de middenlijn van de railring:
+    // buitenmaat = w/d, rail-ring is railWidth breed naar binnen,
+    // midden van de ring ligt op w/2 - railWidth/2 vanaf het midden.
+    const midOffsetX = w/2 - railWidth/2;
+    const midOffsetZ = d/2 - railWidth/2;
+
+    const xLeft  = x - midOffsetX;
+    const xRight = x + midOffsetX;
+    const zFront = z - midOffsetZ;
+    const zBack  = z + midOffsetZ;
+
+    // horizontale segmenten (voor- en achterkant)
+    rails.push({type:'h', x1: xLeft,  x2: xRight, z: zFront});
+    rails.push({type:'h', x1: xLeft,  x2: xRight, z: zBack});
+
+    // verticale segmenten (links en rechts)
+    rails.push({type:'v', z1: zFront, z2: zBack,  x: xLeft});
+    rails.push({type:'v', z1: zFront, z2: zBack,  x: xRight});
+ 
+  }
+
+
+  const xLeftMin  = 0,          xLeftMax  = xW1 - FREEST.t/2;
+  const xMidMin   = xW1 + FREEST.t/2, xMidMax   = xW2 - FREEST.t/2;
+  const xRightMin = xW2 + FREEST.t/2, xRightMax = ROOM.L;
+  addCeilingBoxRailsSpots(xLeftMin,  xLeftMax);
+  addCeilingBoxRailsSpots(xMidMin,   xMidMax);
+  addCeilingBoxRailsSpots(xRightMin, xRightMax);
+
+
+  // ======= Helpers voor spots aan rails =======
+  function closestPointOnRails(gx, gz){
+    if (!rails.length) return {x:gx, z:gz};
+    let bestX = gx, bestZ = gz;
+    let bestD2 = Infinity;
+
+    for (let r of rails){
+      if (r.type === 'h'){
+        let cx = Math.min(Math.max(gx, r.x1), r.x2);
+        let cz = r.z;
+        let dx = gx - cx;
+        let dz = gz - cz;
+        let d2 = dx*dx + dz*dz;
+        if (d2 < bestD2){
+          bestD2 = d2;
+          bestX = cx;
+          bestZ = cz;
+        }
+      } else {
+        let cz = Math.min(Math.max(gz, r.z1), r.z2);
+        let cx = r.x;
+        let dx = gx - cx;
+        let dz = gz - cz;
+        let d2 = dx*dx + dz*dz;
+        if (d2 < bestD2){
+          bestD2 = d2;
+          bestX = cx;
+          bestZ = cz;
+        }
+      }
+    }
+    return {x: bestX, z: bestZ};
+  }
+
+  function createSpotForArtwork(g){
+  if (!g || !g.visible) return;
+  if (!rails.length) return;
+
+  // zelfde plafond & railhoogtes als in addCeilingBoxRailsSpots
+  const yCeilBottom = yCeilCtr - ceilThk/2;
+  const yRailTop    = yCeilBottom - RAIL_DROP;
+  const yRailCenter = yRailTop - railThk/2;
+  const railBottom  = yRailCenter - railThk/2;
+
+  const mountH = 0.05;   // montageblokje
+  const gapY   = 0.005;  // klein kiertje tussen rail en blokje
+
+  // midden van het montageblokje van de lamp
+  const lampCenterY = railBottom - gapY - mountH/2;
+
+  // --- ECHTE MIDDENPUNT VAN HET SCHILDERIJ (wereldcoördinaat) ---
+  const bbox   = new THREE.Box3().setFromObject(g);
+  const center = new THREE.Vector3();
+  bbox.getCenter(center);
+
+  // horizontaal: dichtstbijzijnde punt op de rail, maar nu op basis van het doekcentrum
+  const anchor = closestPointOnRails(center.x, center.z);
+  const pos    = new THREE.Vector3(anchor.x, lampCenterY, anchor.z);
+
+  // ========= SPOTLIGHT =========
+  const light = new THREE.SpotLight(
+    0xfff8e8,   // iets warmer galerielicht
+    3.0,        // meer intensiteit
+    24,         // grotere reikwijdte
+    1.1,        // wordt later nog overschreven, maar alvast breed
+    0.98,
+    1.0
+  );
+
+  light.decay    = 0.9;
+  light.penumbra = 1.0;  // superzachte rand
+  light.castShadow = true;
+  light.shadow.mapSize.width  = 1024;
+  light.shadow.mapSize.height = 1024;
+  light.shadow.radius = 5;
+  light.shadow.bias   = -0.0004;
+
+  // positie van de spot: recht boven het ankerpunt
+  light.position.copy(pos);
+
+  // --- DOEL = middelpunt van het doek, net een tikje ervoor ---
+  const canvasMesh = g.children.find(o => o.userData && o.userData.isCanvas);
+  const target = new THREE.Object3D();
+
+  if (canvasMesh) {
+  const canvasCenter = new THREE.Vector3();
+  canvasMesh.updateWorldMatrix(true, false);
+  canvasMesh.getWorldPosition(canvasCenter);
+
+  const normal = new THREE.Vector3();
+  canvasMesh.getWorldDirection(normal);
+  canvasCenter.add(normal.multiplyScalar(0.02)); // ± 2 cm voor het doek
+
+  // 🔹 hotspot op de muur iets boven het midden van het doek
+  canvasCenter.y += 0.10;   // probeer 0.08–0.15 voor fine-tuning
+
+  target.position.copy(canvasCenter);
+} else {
+  target.position.copy(center);
+}
+
+
+  scene.add(target);
+  light.target = target;
+
+  // spotlight toevoegen aan de scene
+  scene.add(light);
+
+  // ========= LICHTBUNDEL AFSTEMMEN OP FORMAAT =========
+  let sizeMax = g.userData.sizeMax;
+  if (!sizeMax && canvasMesh){
+    const bbCanvas = new THREE.Box3().setFromObject(canvasMesh);
+    const size = bbCanvas.getSize(new THREE.Vector3());
+    sizeMax = Math.max(size.x, size.y);
+  }
+  if (!sizeMax) sizeMax = 1.2; // veilige default
+
+  const distance   = light.position.distanceTo(target.position);
+
+  // breder dan eerst: 1.1x de grootste maat
+  const beamRadius = sizeMax * 1.1;
+  let angle        = Math.atan(beamRadius / distance);  // half-hoek in radialen
+
+  // nog steeds een beetje begrenzen, maar veel ruimer
+  angle = Math.min(Math.max(angle, 0.15), 1.0);
+
+  light.angle    = angle;
+  light.distance = distance + sizeMax * 3;
+
+  // kleine fill voor zachte rand op het doek
+  //const fill = new THREE.PointLight(0xfff6e0, 0.1, 4, 2.0); // deze weer aanzetten geeft reflectie op doek ??
+  //fill.position.copy(target.position).add(new THREE.Vector3(0, 0.25, 0));
+  //scene.add(fill);
+
+  // ========= ZICHTBARE LAMP-GEOMETRIE =========
+  const bodyH  = 0.12;
+  const bodyR  = 0.030;
+  const ringH  = 0.010;
+  const ringR  = 0.040;
+
+  const bodyGeo  = new THREE.CylinderGeometry(bodyR, bodyR, bodyH, 24);
+  const ringGeo  = new THREE.CylinderGeometry(ringR, ringR, ringH, 24);
+  const mountGeo = new THREE.BoxGeometry(0.05, mountH, 0.05);
+
+  const lamp = new THREE.Group();
+  lamp.position.copy(pos);
+
+  const mount = new THREE.Mesh(mountGeo, matSpotMount);
+  mount.position.set(0, 0, 0);
+
+  const body = new THREE.Mesh(bodyGeo, matSpotBody);
+  body.position.set(0, -(mountH/2 + bodyH/2), 0);
+
+  const ring = new THREE.Mesh(ringGeo, matSpotRing);
+  ring.position.set(0, -(mountH/2 + bodyH + ringH/2), 0);
+
+  lamp.add(mount);
+  lamp.add(body);
+  lamp.add(ring);
+
+  // Lamp richting schilderij draaien, nu exact naar het target
+  const toArt   = new THREE.Vector3().subVectors(target.position, pos).normalize();
+  const fromDir = new THREE.Vector3(0, -1, 0);
+  const q       = new THREE.Quaternion().setFromUnitVectors(fromDir, toArt);
+  lamp.quaternion.copy(q);
+
+  scene.add(lamp);
+}
+
+
+  function registerArtworkForLighting(group){
+    artworks.push(group);
+    createSpotForArtwork(group);
+  }
+
+  // ======= ARTWORK (frame + doek) =======
+  const frameW = 2.0, frameH = 2.0, frameDepth = 0.015; // max doekmaat
+  const frameBorder = 0.03;
+  const yArt = H_EYE;
+
+  const FRAME_TYPES = {
+    modern: {
+      color: 0x202225,
+      depth: frameDepth,
+      roughness: 0.25,
+      metalness: 0.20,
+      border: frameBorder       // rand
+    },
+    gold: {
+      color: 0xffd447,
+      depth: frameDepth * 1.3,
+      roughness: 0.35,
+      metalness: 0.90,
+      border: frameBorder       //rand
+    },
+    // NIEUW: canvas-optie
+    canvas: {
+      color: 0x777777,          // grijs
+      depth: 0.02,              // ± 2 cm dik
+      roughness: 0.80,
+      metalness: 0.00,
+      border: 0.0               // géén extra rand: even groot als JPG
+    }
+  };
+
+  // Voorbeeld: als je een bepaald werk een gouden lijst wilt geven:
+  // const ART_CONFIG = { "05-2": { frame: "gold" } };
+  const ART_CONFIG = {
+    "05-2": { frame: "gold" },
+    "07-1": { frame: "modern" }
+    };
+
+  // Koppeling van positie-id naar bestandsnaam (zonder .jpg)
+  // Hier zeg je dus: "09-3" gebruikt het bestand "09-3_80x80.jpg"
+  const ART_FILES = {
+    "01-1": "01-1_39x30_Naar-voerman-sr", // HB = 1,332
+    "01-2": "01-2_130x100_Coorten-revisited-I", // HB = 1,276
+    "01-3": "01-3_100x135_Caravaggio-revisited", // HB = 1,344
+    "05-1": "05-1_250x350_Groene-appels-naar-Cezanne",
+    "07-2": "07-2_60x100_Schelp",
+    "07-3": "07-3_86x150_Makreel", // HB = 1,748
+    "08-2": "08-2_100x140_Going-bananas-2",
+    "09-1": "09-1_130x130_Ui-aquarel",
+    "09-2": "09-2_120x120_Paprika",
+    "09-3": "09-3_90x90_Champignon",
+    "10-1": "10-1_60x40_Ei",
+    "10-2": "10-2_107x150_Asperges", // HB = 1,404
+    "11-1": "11-1_120x90_Flesje",
+    "11-2": "11-2_100x210_Roggen"
+  };
+
+    function fileIdForArt(id){
+        return ART_FILES[id] || id;
+    }
+
+    // Haal hoogte x breedte in cm uit de bestandsnaam, bv "09-3_80x60"
+  // → h = 0.80 m, w = 0.60 m
+  function parseSizeFromFileId(fileId){
+    const m = /_(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)/i.exec(fileId);
+    if (!m) return null;
+    return {
+      h: parseFloat(m[1]) / 100, // cm → m (hoogte)
+      w: parseFloat(m[2]) / 100  // cm → m (breedte)
+    };
+  }
+  // Haal een nette titel uit de bestandsnaam
+  // bijv. "09-1_80x80_Kruisbessen-op-steen" → "Kruisbessen op steen"
+  function parseTitleFromFileId(fileId){
+    const parts = fileId.split("_");
+    if (parts.length < 3) return null;
+    // Alles na formaat (80x80) is titel
+    const raw = parts.slice(2).join("_");
+    // vervang streepjes/underscores door spaties
+    let title = raw.replace(/[_\-]+/g, " ").trim();
+    if (!title) return null;
+    // eerste letter hoofdletter
+    title = title.charAt(0).toUpperCase() + title.slice(1);
+    return title;
+  }
+
+
+  function makeFramePlane(id){
+  const cfg = ART_CONFIG[id] || {};
+
+  // 🔹 standaard: canvas, tenzij jij expliciet "modern" of "gold" opgeeft
+  const frameName = cfg.frame || "canvas";
+  const ft        = FRAME_TYPES[frameName];
+
+  const group = new THREE.Group();
+  group.userData.artId    = id;
+  group.userData.isLoaded = false;  // eerst NA het aanmaken van group
+
+  // ---- FRAME (drager / zijkanten van het doek) ----
+  const frameGeo = new THREE.BoxGeometry(1, 1, 1);
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: ft.color,
+    roughness: ft.roughness,
+    metalness: ft.metalness
+  });
+  const frame = new THREE.Mesh(frameGeo, frameMat);
+  frame.castShadow = true;
+  frame.scale.z    = ft.depth;                 // dikte (canvas 2 cm)
+  frame.position.z = -ft.depth/2 - 0.004;      // iets naar achter
+  group.add(frame);
+
+  // ---- DOEK (voorkant met schilderij) ----
+  const canvasMat = matCanvas.clone();
+  const canvasGeo = new THREE.PlaneGeometry(1, 1);
+  const canvas    = new THREE.Mesh(canvasGeo, canvasMat);
+  canvas.userData.isCanvas = true;
+  canvas.castShadow        = true;
+  canvas.receiveShadow     = true;
+  canvas.position.z        = 0.006;            // net vóór de box
+  group.add(canvas);
+
+  // ---- Schalen op basis van bestand (HxB in bestandsnaam) ----
+  function fitCanvasAndFrame(tex){
+    const fileId = fileIdForArt(id);
+    const parsed = parseSizeFromFileId(fileId);
+
+    let w, h;
+    if (parsed){
+      h = parsed.h;
+      w = parsed.w;
+    } else {
+      const maxW = frameW;
+      const maxH = frameH;
+      const img  = tex.image;
+      const aspect = img.width / img.height;
+      w = maxW;
+      h = w / aspect;
+      if (h > maxH){
+        h = maxH;
+        w = h * aspect;
+      }
+    }
+
+    // doek = exact schilderijformaat
+    canvas.scale.set(w, h, 1);
+
+    let totalW = w;
+    let totalH = h;
+    if (frameName !== "canvas"){
+      totalW = w + 2 * frameBorder;
+      totalH = h + 2 * frameBorder;
+    }
+    frame.scale.x = totalW;
+    frame.scale.y = totalH;
+
+    group.userData.sizeMax = Math.max(w, h);
+  }
+
+  const loader = new THREE.TextureLoader();
+  const fileId = fileIdForArt(id);
+  const url    = 'schilderijen/' + fileId + '.jpg';
+
+  loader.load(
+    url,
+    (tex)=>{
+      tex.colorSpace = THREE.SRGBColorSpace;
+      canvas.material.map = tex;
+      canvas.material.needsUpdate = true;
+
+      if (tex.image && tex.image.width && tex.image.height){
+        fitCanvasAndFrame(tex);
+      } else {
+        const dummy = { image:{width:frameW, height:frameH} };
+        fitCanvasAndFrame(dummy);
+      }
+
+      // bestandsnaam + titel opslaan
+      group.userData.fileId = fileId;
+      const niceTitle = parseTitleFromFileId(fileId);
+      if (niceTitle) group.userData.title = niceTitle;
+
+      // ✅ markeer dat er echt een schilderij hangt
+      group.userData.isLoaded = true;
+
+      window.__artCount = (window.__artCount || 0) + 1;
+      updateCount();
+      registerArtworkForLighting(group);
+    },
+    undefined,
+    ()=>{
+      console.warn('Image load failed:', url, '— hiding frame (geen spot)');
+      group.visible = false;
+    }
+  );
+
+  return group;
+}
+
+
+  // ======= Plaatsen schilderijen =======
+  // Tussenwand-zijde = 1 wandvlak met ART_PER_SEG schilderijen
+  function addArtOnFreestanding(px, onEastSide){
+    const panelId = nextPanelId();
+
+    const z1 = FREEST.inset;
+    const z2 = ROOM.W - FREEST.inset;
+    const usable = z2 - z1;
+    const step = usable / ART_PER_SEG;
+
+    for (let i = 0; i < ART_PER_SEG; i++){
+      const cz = z1 + step * (i + 0.5);
+      const id = `${panelId}-${i+1}`;
+      const g  = makeFramePlane(id);
+
+      const offset = FREEST.t/2 + 0.06 + frameDepth;
+      const x = px + (onEastSide ? +offset : -offset);
+
+      g.position.set(x, yArt, cz);
+      g.rotation.y = onEastSide ? Math.PI/2 : -Math.PI/2;
+      scene.add(g);
+    }
+  }
+
+  // Korte buitenwand = 1 wandvlak met ART_PER_SEG schilderijen
+  function addArtOnOuterShortWall(xFixed, xSign){
+    const panelId = nextPanelId();
+
+    const z1 = 0.9;
+    const z2 = ROOM.W - 0.9;
+    const usable = z2 - z1;
+    const step = usable / ART_PER_SEG;
+
+    for (let i = 0; i < ART_PER_SEG; i++){
+      const cz = z1 + step * (i + 0.5);
+      const id = `${panelId}-${i+1}`;
+      const g  = makeFramePlane(id);
+
+      const off = (WALL_T/2 + WALL_HANG_OFFSET + frameDepth) * xSign;
+      g.position.set(xFixed + off, yArt, cz);
+      g.rotation.y = xSign > 0 ? Math.PI/2 : -Math.PI/2;
+      scene.add(g);
+    }
+  }
+
+  // Lange buitenwand = 3 wandvlakken (left/mid/right) × ART_PER_SEG schilderijen
+  function addArtOnOuterLongWall(facingNorth){
+    const rooms = [
+      {x1:0,                   x2:xW1 - FREEST.t/2},
+      {x1:xW1 + FREEST.t/2,   x2:xW2 - FREEST.t/2},
+      {x1:xW2 + FREEST.t/2,   x2:ROOM.L}
+    ];
+    rooms.forEach(r=>{
+      const panelId = nextPanelId();
+
+      const x1 = r.x1 + 0.6;
+      const x2 = r.x2 - 0.6;
+      const width = x2 - x1;
+      const step  = width / ART_PER_SEG;
+
+      for (let i = 0; i < ART_PER_SEG; i++){
+        const cx = x1 + step * (i + 0.5);
+        const id = `${panelId}-${i+1}`;
+        const g  = makeFramePlane(id);
+        const z  = facingNorth
+          ? (0 + (WALL_T/2 + WALL_HANG_OFFSET + frameDepth))
+          : (ROOM.W - (WALL_T/2 + WALL_HANG_OFFSET + frameDepth));
+        g.position.set(cx, yArt, z);
+        g.rotation.y = facingNorth? 0 : Math.PI;
+        scene.add(g);
+      }
+    });
+  }
+
+  // Plaats kunst (volgorde = volgorde van paneelnummers)
+  addArtOnFreestanding(xW1, true);   // paneel 01
+  addArtOnFreestanding(xW2, false);  // paneel 02
+  addArtOnFreestanding(xW2, true);   // paneel 03
+  addArtOnOuterShortWall(0,      +1); // paneel 04 (korte west-wand) //Geen schilderijen op wand 04 benoemen i.v.m. grote foto
+  addArtOnOuterShortWall(ROOM.L, -1); // paneel 05 (korte oost-wand)
+  addArtOnOuterLongWall(true);        // panelen 06,07,08 (zuidwand)
+  addArtOnOuterLongWall(false);       // panelen 09,10,11 (noordwand)
+
+  // ======= Wandlabels (nog steeds met tekst "zuid"/"noord" etc.) =======
+    const WALL_LABELS = {
+    // Zuidwand (lange wand, 3 wandvlakken → 06, 07, 08)
+    "south-left":  { text: "Wand 06", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "south-mid":   { text: "F I S H Y   F R I E N D S  (07)", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "south-right": { text: "Wand 08", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+
+    // Noordwand (lange wand, 3 wandvlakken → 09, 10, 11)
+    "north-left":  { text: "@  T  H  E     G  R  O  C  E  R  Y    (09)", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "north-right": { text: "Wand 11", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "north-mid":   { text: "U N  M I C H'  3  É T O I L E S  (10)", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+
+    // Korte westwand: 1 wandvlak → Wand 04
+    // (er hangen 3 labels, maar allemaal met dezelfde tekst)
+    "west-1":      { text: "Wand 04", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "west-2":      { text: "Wand 04", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "west-3":      { text: "Wand 04", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+
+    // Korte oostwand: 1 wandvlak → Wand 05
+    "east-1":      { text: "Wand 05", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "east-2":      { text: "Wand 05", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+    "east-3":      { text: "Wand 05", color: "#111111", fontSize: 100, fontFamily: "system-ui" },
+  
+    // Tussenwanden – hier houden we je bestaande teksten (welkom etc.)
+    "midwall1-left":  { text: "C O L O R S  O F  D E L F T a r t g a l l e r y",  color:"#ffffff", fontSize:100, fontFamily:"system-ui" },
+    "midwall1-right": { text: "O L D  M A S T E R S  -  N E W  S T Y L E (01)", color:"#ffffff", fontSize:100, fontFamily:"system-ui" },
+    "midwall2-left":  { text: "Wand 02", color:"#ffffff", fontSize:100, fontFamily:"system-ui" },
+    "midwall2-right": { text: "O L D  M A S T E R S - N E W  S T Y L E (03)", color:"#ffffff", fontSize:100, fontFamily:"system-ui" }
+  };
+
+  // Leeg label voor muurteksten – SHARPER VERSION
+
+  function makeWallLabelMesh(key){
+  const cfgBase = { text: key, color: "#111111", fontSize: 32, fontFamily: "system-ui" };
+  const cfg = Object.assign({}, cfgBase, WALL_LABELS[key] || {});
+
+  const canvas = document.createElement("canvas");
+  canvas.width  = 2048;    // hoge resolutie voor scherpe tekst
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.font = cfg.fontSize + "px " + cfg.fontFamily;
+  ctx.fillStyle   = cfg.color;
+  ctx.textBaseline = "middle";
+  ctx.textAlign    = "center";
+
+  // middelpunt van het canvas
+  const cx = canvas.width  / 2;
+  const cy = canvas.height / 2;
+
+  // tekst gecentreerd in het vlak
+  ctx.fillText(cfg.text, cx, cy);
+
+  // voor dynamische breedte toch even meten
+  const metrics   = ctx.measureText(cfg.text);
+  const textWidth = metrics.width;
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+
+  const baseWorldH = 0.50;
+  const baseWorldW = 2.5;
+  const usedWidth  = textWidth * 1.1; // klein beetje marge
+  const factor     = usedWidth / canvas.width;
+  const worldW     = Math.max(baseWorldW * factor, 1.0);
+  const worldH     = baseWorldH;
+
+  const geo = new THREE.PlaneGeometry(worldW, worldH);
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.userData.isWallLabel = true;
+  return mesh;
+}
+
+
+  function addWallLabels(){
+  // Één uniforme hoogte voor álle wandlabels
+  const yLabel = ROOM.H - 0.30;
+
+  // SOUTH – 3 wandvlakken, label in het midden van elk vlak
+  (function(){
+    const zFace = 0 + WALL_T/2 + 0.02;
+    const rooms = [
+      { key: "south-left",  x1:0,                 x2:xW1 - FREEST.t/2 },
+      { key: "south-mid",   x1:xW1 + FREEST.t/2, x2:xW2 - FREEST.t/2 },
+      { key: "south-right", x1:xW2 + FREEST.t/2, x2:ROOM.L }
+    ];
+    rooms.forEach(r=>{
+      const xLabel = (r.x1 + r.x2) / 2; // midden van het wandvlak
+      const m = makeWallLabelMesh(r.key);
+      m.position.set(xLabel, yLabel, zFace + 0.01);
+      m.rotation.y = 0;
+      scene.add(m);
+    });
+  })();
+
+  // NORTH – idem, maar gespiegeld
+  (function(){
+    const zFace = ROOM.W - WALL_T/2 - 0.02;
+    const rooms = [
+      { key: "north-left",  x1:0,                 x2:xW1 - FREEST.t/2 },
+      { key: "north-mid",   x1:xW1 + FREEST.t/2, x2:xW2 - FREEST.t/2 },
+      { key: "north-right", x1:xW2 + FREEST.t/2, x2:ROOM.L }
+    ];
+    rooms.forEach(r=>{
+      const xLabel = (r.x1 + r.x2) / 2;
+      const m = makeWallLabelMesh(r.key);
+      m.position.set(xLabel, yLabel, zFace - 0.01);
+      m.rotation.y = Math.PI;
+      scene.add(m);
+    });
+  })();
+
+  // WEST – korte wand: één label in het midden, zelfde hoogte als de rest
+  (function(){
+    const xFace   = 0 + WALL_T/2 + 0.02;
+    const zCenter = ROOM.W / 2;
+
+    const m = makeWallLabelMesh("west-1"); // "Wand 04"
+    m.position.set(xFace + 0.30, yLabel, zCenter);
+    // voorkant naar binnen (richting +X)
+    m.rotation.y = Math.PI/2;
+
+    scene.add(m);
+  })();
+
+  // EAST – korte wand: één label in het midden, zelfde hoogte
+  (function(){
+    const xFace   = ROOM.L - WALL_T/2 - 0.02;
+    const zCenter = ROOM.W / 2;
+
+    const m = makeWallLabelMesh("east-1"); // "Wand 05"
+    m.position.set(xFace - 0.30, yLabel, zCenter);
+    // voorkant naar binnen (richting -X)
+    m.rotation.y = -Math.PI/2;
+
+    scene.add(m);
+  })();
+
+  // MIDDLE WALL 1 – laten we in dezelfde hoogte
+  (function(){
+    const z1 = 0.4;
+    const z2 = ROOM.W - 0.4;
+    const midZ = (z1 + z2) / 2;
+
+    const xLeftFace  = xW1 - FREEST.t/2;
+    const xRightFace = xW1 + FREEST.t/2;
+
+    const mL = makeWallLabelMesh("midwall1-left");   // WELKOM BIJ...
+    mL.position.set(xLeftFace - 0.02, yLabel, midZ);
+    mL.rotation.y = -Math.PI/2;
+    scene.add(mL);
+
+    const mR = makeWallLabelMesh("midwall1-right");  // Wand 01
+    mR.position.set(xRightFace + 0.02, yLabel, midZ);
+    mR.rotation.y =  Math.PI/2;
+    scene.add(mR);
+  })();
+
+  // MIDDLE WALL 2 – idem
+  (function(){
+    const z1 = 0.4;
+    const z2 = ROOM.W - 0.4;
+    const midZ = (z1 + z2) / 2;
+
+    const xLeftFace2  = xW2 - FREEST.t/2;
+    const xRightFace2 = xW2 + FREEST.t/2;
+
+    const mL2 = makeWallLabelMesh("midwall2-left");   // Wand 02
+    mL2.position.set(xLeftFace2 - 0.02, yLabel, midZ);
+    mL2.rotation.y = -Math.PI/2;
+    scene.add(mL2);
+
+    const mR2 = makeWallLabelMesh("midwall2-right");  // Wand 03
+    mR2.position.set(xRightFace2 + 0.02, yLabel, midZ);
+    mR2.rotation.y =  Math.PI/2;
+    scene.add(mR2);
+  })();
+}
+
+addWallLabels();
+
+// ======= Welkomswand: tekst – JPG – tekst =======
+
+// Helper: maak een tekstpaneel (witte letters op transparante achtergrond)
+function makeTextPanel(text, w, h) {
+  const canvas = document.createElement("canvas");
+  canvas.width  = 2048;
+  canvas.height = 1024;
+  const ctx = canvas.getContext("2d");
+
+  // transparante achtergrond
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // tekstinstellingen
+  ctx.fillStyle   = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.textAlign    = "left"; //center";
+
+  const lines = text.split("\n");
+  const baseFontSize = 60; // kun je later aanpassen
+  const lineHeight   = baseFontSize * 1.2;
+
+  // verticaal centreren
+  const totalHeight = lineHeight * lines.length;
+  const cy = canvas.height / 2;
+  const cx = 10; // canvas.width  / 2;
+
+  ctx.font = baseFontSize + "px system-ui, -apple-system, Segoe UI, sans-serif";
+
+  lines.forEach((line, i) => {
+    const y = cy - totalHeight/2 + i * lineHeight + lineHeight/2;
+    ctx.fillText(line, cx, y);
+  });
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true
+  });
+
+  const geo = new THREE.PlaneGeometry(w, h);
+  const mesh = new THREE.Mesh(geo, mat);
+  return mesh;
+}
+
+(function addWelcomeTriptych() {
+  // Afmetingen per paneel
+  const panelW = 2.4;   // breedte per vlak
+  const panelH = 2.0;   // hoogte
+  const gap    = 0.40;  // tussenruimte
+
+  // Positie op de linkerkant van de eerste tussenwand (midwall1-left)
+  const z1   = 0.4;
+  const z2   = ROOM.W - 0.4;
+  const midZ = (z1 + z2) / 2;
+
+  const xLeftFace = xW1 - FREEST.t/2;
+  const yCenter   = 1.6; // hoogte van het midden
+
+  // Totale breedte langs de wand (in Z-richting)
+  const total = panelW * 3 + gap * 2;
+
+  // Z-posities van links–midden–rechts paneel
+  const zLeft   = midZ - (total/2 - panelW/2);
+  const zCenter = midZ;
+  const zRight  = midZ + (total/2 - panelW/2);
+
+  // 🔹 LINKER TEKSTPANEEL !! gebruik backticks toets links naast toest 1 en volgende regel in plaats van "" en /n
+  const leftText = makeTextPanel( 
+    `Welkom bij Colors of Delft
+    een virtuele kunstgalerij gericht op schilderkunst
+    
+    De galerie belicht het verbindende karakter van kunst
+    de kracht om mensen samen te brengen en om beelden 
+    uit het verleden en het heden met elkaar te verbinden.
+
+    Gastkunstenaars ?
+
+    5% van iedere verkoop wordt structureel gedoneerd
+    aan kunsteducatie voor kinderen in Delft en regio,
+    zodat creativiteit voor iedereen bereikbaar blijft.`,
+    panelW,
+    panelH
+  );
+  leftText.position.set(xLeftFace - 0.03, yCenter, zLeft);
+  leftText.rotation.y = -Math.PI/2; // naar de zaal gericht
+  scene.add(leftText);
+
+  // 🔹 MIDDEN: JPG-PANEEL
+  const texMid = new THREE.TextureLoader().load("algemeen/info2.jpg");
+  texMid.colorSpace = THREE.SRGBColorSpace;
+
+  const matMid = new THREE.MeshBasicMaterial({ map: texMid });
+  const midPanel = new THREE.Mesh(
+    new THREE.PlaneGeometry(panelW, panelH),
+    matMid
+  );
+  midPanel.position.set(xLeftFace - 0.03, yCenter, zCenter);
+  midPanel.rotation.y = -Math.PI/2;
+  scene.add(midPanel);
+
+  // 🔹 RECHTS TEKSTPANEEL
+  const rightText = makeTextPanel(
+  `Do van Eijs (1959) 
+  combineert zijn achtergrond als architect met een passie voor schilderen
+  die hij pas na zijn zestigste ontdekte. 
+  Als autodidact ontwikkelde hij een eigen beeldtaal waarin eenvoud,
+  licht en ruimte centraal staan. Zijn werk beweegt zich tussen de serene
+  rust van het stilleven en de vervreemdende abstractie van AI.
+
+  Door AI te voeden met zijn eigen schilderijen ontstaan nieuwe beelden:
+  variaties, interpretaties en onverwachte vertakkingen van zijn handschrift.
+  Zo wordt zijn bestaande oeuvre zelf een bron voor nieuwe kunst,
+  waar het alledaagse en het universele elkaar raken
+  en de toeschouwer wordt uitgenodigd tot verstilling en reflectie.`,
+    panelW,
+    panelH
+  );
+  rightText.position.set(xLeftFace - 0.03, yCenter, zRight);
+  rightText.rotation.y = -Math.PI/2;
+  scene.add(rightText);
+})();
+
+
+// ======================
+// FOTO OP WAND 04 – VOLLEDIG UITGEVULD
+// ======================
+
+// Een klein kiertje rondom, zodat we geen z-fighting met de muur krijgen
+const edgeGap = 0.02;
+
+// Breedte langs de wand (tussen noord- en zuidwand)
+const wallW = ROOM.W - edgeGap * 2;
+
+// Hoogte = volledige ruimtehoogte
+const wallH = ROOM.H;
+
+// Positie voor korte westwand (x = links)
+const xFace   = 0 + WALL_T/2 + 0.001;    // net voor de muur
+const zCenter = ROOM.W / 2;
+
+// Foto laden
+const texLucht = new THREE.TextureLoader().load("textures/achterwand.jpg");
+texLucht.colorSpace = THREE.SRGBColorSpace;
+texLucht.wrapS = THREE.ClampToEdgeWrapping;
+texLucht.wrapT = THREE.ClampToEdgeWrapping;
+
+// Materiaal – matte wandprint, reageert op licht
+const matLucht = new THREE.MeshStandardMaterial({
+  map: texLucht,
+  color: 0xffffff,
+  roughness: 0.93,
+  metalness: 0.0
+});
+
+// Groot paneel dat bijna de hele wand dekt
+const luchtPanel = new THREE.Mesh(
+  new THREE.PlaneGeometry(wallW, wallH),   
+  matLucht
+);
+
+// y = midden van de ruimtehoogte
+luchtPanel.position.set(xFace + 0.01, ROOM.H / 2, zCenter);
+luchtPanel.rotation.y = Math.PI/2;   // naar binnen gericht
+
+scene.add(luchtPanel);
+
+
+  // ======= Route (camera + minimap) =======
+  const zTop = off, zBot = ROOM.W - off;
+  const xCenter = (xW1 + xW2)/2;
+  const xLeftInnerFace  = xW1 - FREEST.t/2;
+  const xRightInnerFace = xW2 + FREEST.t/2;
+  const xLeftCenter  = (off + xLeftInnerFace) / 2;
+  const xRightCenter = (xRightInnerFace + (ROOM.L - off)) / 2;
+  const pathSeq = [
+    [xLeftCenter,  zTop],
+    [xLeftCenter,  zBot],
+    [xCenter,      zBot],
+    [xCenter,      zTop],
+    [xRightCenter, zTop],
+    [xRightCenter, zBot],
+    [xCenter,      zBot],
+    [xCenter,      zTop],
+    [xLeftCenter,  zTop]
+  ];
+  const pts = pathSeq.map(p=>new THREE.Vector3(p[0],0.02,p[1]));
+  const seg=[]; let total=0; for(let i=0;i<pts.length-1;i++){ const d=pts[i].distanceTo(pts[i+1]); seg.push(d); total+=d; }
+  function getAt(s){
+    let t=(s%total+total)%total, acc=0;
+    for(let i=0;i<seg.length;i++){ const d=seg[i]; if(t<=acc+d){
+      const a=pts[i], b=pts[i+1], u=(t-acc)/d;
+      const x=a.x+(b.x-a.x)*u, z=a.z+(b.z-a.z)*u;
+      const dir=Math.atan2(b.x-a.x,b.z-a.z); return {x,z,dir};
+    } acc+=d; }
+    const a=pts[pts.length-2], b=pts[pts.length-1];
+    return {x:b.x,z:b.z,dir:Math.atan2(b.x-a.x,b.z-a.z)};
+  }
+  let s=0, viewOffset=0;
+  const p0 = getAt(0);
+  const targetX = xW1, targetZ = ROOM.W/2;
+  viewOffset = Math.atan2(targetX - p0.x, targetZ - p0.z) - p0.dir + Math.PI;
+
+  let drag=false,lastX=0; const SENS=0.003;
+  canvas.addEventListener('mousedown',e=>{ if(e.button!==0)return; drag=true; lastX=e.clientX; });
+  addEventListener('mouseup',()=>drag=false);
+  addEventListener('mousemove',e=>{ if(!drag)return; viewOffset -= (e.clientX-lastX)*SENS; lastX=e.clientX; });
+  addEventListener('wheel',e=>{ e.preventDefault(); s += (e.deltaY<0?SCROLL_STEP:-SCROLL_STEP); }, {passive:false});
+
+  const raycaster=new THREE.Raycaster(); const mouse=new THREE.Vector2();
+  const tooltip=document.getElementById('tooltip');
+  const modal=document.getElementById('modal');
+  const mtitle=document.getElementById('mtitle');
+  const mimg=document.getElementById('mimg');
+  let modalOpen=false;
+  document.getElementById('mclose').onclick=()=>{ modal.style.display='none'; modalOpen=false; canvas.style.pointerEvents='auto'; tooltip.style.display='none'; };
+  addEventListener('keydown', (e)=>{ if(e.key==='Escape' && modalOpen){ modal.style.display='none'; modalOpen=false; canvas.style.pointerEvents='auto'; tooltip.style.display='none'; } });
+
+  function onMove(e){
+  if(modalOpen){
+    tooltip.style.display='none';
+    return;
+  }
+
+  mouse.x = (e.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  const hits = raycaster
+    .intersectObjects(scene.children, true)
+    .filter(h => {
+      const p = h.object.parent;
+      return p &&
+             p.userData &&
+             p.userData.artId &&
+             p.userData.isLoaded &&   // 🔹 alleen als er echt een schilderij hangt
+             p.visible !== false;
+    });
+
+  if (hits.length){
+    const g = hits[0].object.parent;
+    tooltip.style.display='block';
+    const title = g.userData.title || ('Klik voor details: ' + g.userData.artId);
+    tooltip.textContent = title;
+    tooltip.style.left = (e.clientX+12)+'px';
+    tooltip.style.top  = (e.clientY+12)+'px';
+  } else {
+    tooltip.style.display='none';
+  }
+}
+
+
+  function onClick(e){
+  if (modalOpen) return;
+
+  // Raycast vanaf muis naar de scene
+  raycaster.setFromCamera(
+    {
+      x: (e.clientX / innerWidth) * 2 - 1,
+      y: -(e.clientY / innerHeight) * 2 + 1
+    },
+    camera
+  );
+
+  const hits = raycaster
+    .intersectObjects(scene.children, true)
+    .filter(h =>
+      h.object.parent &&
+      h.object.parent.userData &&
+      h.object.parent.userData.artId
+    );
+
+  if (!hits.length) return;
+
+  const g  = hits[0].object.parent;
+  const id = g.userData.artId;
+
+  // Gebruik fileId en titel uit userData (opgeslagen in makeFramePlane),
+  // en anders netjes terugvallen op de standaard
+  const fileId = g.userData.fileId || fileIdForArt(id);
+  const title  = g.userData.title || ('Werk ' + id);
+
+  // Titel in de kop van het modal
+  mtitle.textContent = title;
+
+  // Juiste jpg tonen
+  mimg.src = 'schilderijen/' + fileId + '.jpg';
+
+  // Tekstblok rechts in het modal bijwerken (optioneel maar handig)
+  const desc = document.getElementById('mdesc');
+  if (desc){
+    desc.innerHTML = `
+      <div><strong>${title}</strong></div>
+      <div style="margin-top:4px;font-size:12px;opacity:0.8">
+        ID: ${id}<br/>
+        Bestandsnaam: <code>schilderijen/${fileId}.jpg</code>
+      </div>
+    `;
+  }
+
+  modal.style.display = 'flex';
+  modalOpen = true;
+  canvas.style.pointerEvents = 'none';
+  tooltip.style.display = 'none';
+}
+
+  addEventListener('mousemove', onMove);
+  addEventListener('click', onClick);
+
+  const mini=document.getElementById('mini'), mctx=mini.getContext('2d');
+  mini.style.transform = 'rotate(-90deg) scale(0.8)';
+  mini.style.transformOrigin = 'top left';
+
+  mini.style.position = 'fixed';
+  mini.style.left = '50px';
+  mini.style.top  = '300px';
+
+  function drawMini(pos){
+    const w=mini.width,h=mini.height,margin=8;
+    const sx=(w-margin*2)/ROOM.L, sz=(h-margin*2)/ROOM.W, scale=Math.min(sx,sz);
+    const ox=(w-ROOM.L*scale)/2, oz=(h-ROOM.W*scale)/2;
+    mctx.clearRect(0,0,w,h);
+    mctx.strokeStyle="rgba(255,255,255,.6)"; mctx.lineWidth=1; mctx.strokeRect(ox,oz,ROOM.L*scale,ROOM.W*scale);
+    mctx.fillStyle="rgba(255,255,255,.45)";
+    const freeLen=ROOM.W - FREEST.inset*2;
+    [xW1,xW2].forEach(px=>{ const x=ox+px*scale - (FREEST.t*scale)/2; const z=oz+FREEST.inset*scale; mctx.fillRect(x,z,FREEST.t*scale,freeLen*scale); });
+    mctx.setLineDash([6,4]); mctx.beginPath(); mctx.strokeStyle="#8c8c8c"; mctx.lineWidth=2;
+    pathSeq.forEach((p,i)=>{ const vx=ox+p[0]*scale, vz=oz+p[1]*scale; if(i===0)mctx.moveTo(vx,vz); else mctx.lineTo(vx,vz); });
+    mctx.stroke(); mctx.setLineDash([]);
+    const px=ox+pos.x*scale, pz=oz+pos.z*scale; mctx.fillStyle="#00ffd5"; mctx.beginPath(); mctx.arc(px,pz,3,0,Math.PI*2); mctx.fill();
+  }
+
+  function animate(){ requestAnimationFrame(animate);
+    const p=getAt(s); camera.position.set(p.x,H_EYE,p.z); camera.rotation.set(0,p.dir+viewOffset,0,'YXZ');
+    renderer.render(scene,camera); drawMini({x:p.x,z:p.z}); }
+  animate();
+
+  // ======= Sky texture =======
+  function makeSkyTexture(){
+    const hour=new Date().getHours();
+    const day=hour>=7 && hour<20;
+    const c=document.createElement('canvas'); c.width=1024; c.height=512;
+    const g=c.getContext('2d'); const grd=g.createLinearGradient(0,0,0,512);
+    if(day){ grd.addColorStop(0,'#9ecaff'); grd.addColorStop(1,'#e8f3ff'); }
+    else   { grd.addColorStop(0,'#070b18'); grd.addColorStop(1,'#0b1122'); }
+    g.fillStyle=grd; g.fillRect(0,0,1024,512);
+    if(!day){
+      g.fillStyle='white';
+      for(let i=0;i<350;i++){ const x=Math.random()*1024, y=Math.random()*512, r=Math.random()*1.1+0.3;
+        g.globalAlpha = Math.random()*0.8+0.2; g.beginPath(); g.arc(x,y,r,0,Math.PI*2); g.fill();
+      } g.globalAlpha=1;
+    }
+    const tex=new THREE.CanvasTexture(c); tex.colorSpace=THREE.SRGBColorSpace; return tex;
+  }
+function generateNoise(){
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const img = g.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4){
+    const v = Math.random() * 255;
+    img.data[i] = img.data[i+1] = img.data[i+2] = v;
+    img.data[i+3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+function makeCeilingPatternTexture(){
+  const size = 2048;
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+
+  // Achtergrond = zelfde toon als plafond
+  g.fillStyle = "#f7f7f7";
+  g.fillRect(0, 0, size, size);
+
+  // Lijnstijl voor alle cirkels
+  g.strokeStyle = "rgba(60,60,60,0.8)";
+  g.lineWidth   = 26;
+  g.lineCap     = "round";
+
+  /* ff niets tekenen op het verlaggde plafond
+  function circle(cx, cy, r){
+    g.beginPath();
+    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.stroke();
+  }
+
+  // 🔵 CIRKEL 1 – links/boven, grote straal
+  circle(
+    size * 0.30,   // x
+    size * 0.28,   // y
+    size * 0.55    // straal
+  );
+
+  // 🔵 CIRKEL 2 – meer naar rechts/midden, nog grotere straal
+  circle(
+    size * 0.82,   // x
+    size * 0.60,   // y
+    size * 0.60    // straal
+  );
+
+  // 🔵 CIRKEL 3 – links/onder, kleinere straal
+  circle(
+    size * 0.12,   // x
+    size * 0.78,   // y
+    size * 0.40    // straal
+  );
+
+  // Canvas knipt vanzelf alles af buiten de randen → alleen zichtbare delen blijven.
+
+  */
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.repeat.set(1, 1);   // geen herhaling
+
+  return tex;
+}
+
+
+
+})();
+</script>
+
+</body>
+</html>
